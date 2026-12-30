@@ -6,7 +6,7 @@ brightness, etc.
 
 ## What it does
 
-- Connects to `wss://<host>:<port>/ws?device=<deviceId>&fw=<version>&caps=heartbeat,probe,ack,rotate,state`
+- Connects to `wss://<host>:<port>/ws?device=<deviceId>&fw=<version>&caps=heartbeat,probe,ack,rotate,state,cue`
   with the token in an `Authorization: Bearer <token>` header (from 1.7.0, REQ-025; earlier
   firmware sent `&token=` in the URL). `/ota/check` sends the same header, and so does the firmware
   download, but only when the manifest's `url` is on the device host itself (same host and port as
@@ -24,11 +24,15 @@ brightness, etc.
     (the same one used by the JSON API), then replies
     `{"type":"state_applied","id":...}` on success or
     `{"type":"state_rejected","id":...,"reason":...}` on failure.
+  - `{"type":"cue","id":...,"pattern":"pulse"|"breathe"|"chase"|"sweep","rgb":[r,g,b],"ms":1-10000}`
+    (from 1.20.0, REQ-282) plays a short light on top of what the strip shows and changes no state;
+    see `glowline_apicue.h`. Answered with `{"type":"cue_started","id":...}` when its first frame is
+    drawn, or `{"type":"cue_rejected","id":...,"reason":"unknown_pattern"|"bad_args"|"busy"}`.
   - Anything else (a non-JSON reply like the server's `"pong"`, or a legacy
     raw un-enveloped state push) falls back to applying it directly to
     WLED's state, unchanged from before.
 - Reconnects with exponential backoff (1s doubling up to a 60s cap) whenever
-  the connection drops.
+  the connection drops, but not while a cue plays (the TLS handshake would freeze it).
 - While connected, sends both a control-frame ping and an app-level `"ping"`
   text-frame heartbeat every 30s, and requires *something* back (a pong, or
   any other inbound frame) within 90s. A TCP socket can report

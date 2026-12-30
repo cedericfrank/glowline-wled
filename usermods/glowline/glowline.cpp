@@ -16,6 +16,7 @@
 #include "glowline_ble.h"
 #include "glowline_burnin.h"
 #include "glowline_cue.h"
+#include "glowline_apicue.h"
 #include "glowline_scan.h"
 #include "glowline_wrongpw.h"
 #ifdef GLOWLINE_BENCH_ISR_GAP
@@ -402,6 +403,10 @@ class GlowlineUsermod : public Usermod {
     unsigned long bootCueFillStartedAt = 0; // the white's fade-in counts from here
     bool serverPushedDuringCue = false; // the cue then ends on the pushed state, not the saved view
 
+    // Cue asked for by the server (glowline_apicue.h, REQ-282), drawn on top by drawCue().
+    GlowlineApiCue::Player apiCue;
+    unsigned long apiCueFrameAt = 0;
+
     // Last view (REQ-030/REQ-032): the strip comes back after a reboot showing its last view, parts
     // included, before (or without) reaching the server. A plain state frame with top-level
     // "view":true is the server putting the strip's own view on it; the resulting state (segment
@@ -766,7 +771,7 @@ class GlowlineUsermod : public Usermod {
       Serial.println(ESP.getFreeHeap());
 
       String target = String("/ws?device=") + urlEncode(wsDeviceId) + "&fw=" + urlEncode(String(F(GLOWLINE_FW_VERSION)))
-                      + "&caps=heartbeat,probe,ack,rotate,state" + "&rst=" + resetReasonName()
+                      + "&caps=heartbeat,probe,ack,rotate,state,cue" + "&rst=" + resetReasonName()
                       + "&up=" + String(uptimeSeconds());
       Serial.print(F("glowline ws: GET "));
       Serial.print(target);
@@ -952,7 +957,7 @@ class GlowlineUsermod : public Usermod {
     }
 
     // Dispatches one inbound text frame per docs/DELIVERY-ACK.md Section 3: a server
-    // probe gets an immediate probe_reply; an enveloped glow push ({"v":1,"id":...,
+    // probe gets an immediate probe_reply; a cue goes to apiCue (REQ-282); an enveloped glow push ({"v":1,"id":...,
     // "state":{...}}) is unwrapped and handed to deserializeState(), acked or nacked
     // by id; anything else (including a non-JSON "pong" reply to our own heartbeat,
     // or a device that predates this envelope) falls back to today's raw-state path.
@@ -982,6 +987,13 @@ class GlowlineUsermod : public Usermod {
         String newToken = String((const char*)(root["token"] | ""));
         releaseJSONBufferLock();
         handleRotateToken(id, newToken);
+        return;
+      }
+
+      if (type && strcmp(type, "cue") == 0) {
+        apiCue.offer(root, cueBusy());
+        releaseJSONBufferLock();
+        sendCueAnswers();
         return;
       }
 
@@ -1220,10 +1232,84 @@ class GlowlineUsermod : public Usermod {
       return true;
     }
 
+    // ---- Cue from the server (glowline_apicue.h, REQ-282) ----
+    // It changes no WLED state: never `bri`, `briLast`, a segment or stateUpdated(). Only the outputs'
+    // brightness is set, for the frame being drawn, and WLED's own current value goes back after it.
+
+    // Something else has the strip. Realtime (LedFx, DDP) stops WLED's own render loop (wled.cpp loop()),
+    // so a cue would be answered and never shown.
+    bool cueBusy() {
+      if (bootCuePhase != BootCuePhase::CUE_DONE || successSignalPlaying || realtimeMode || doReboot) return true;
+#ifdef GLOWLINE_SERIAL_PROVISION
+      if (burnInRun || burnInShowFailed) return true;
+#endif
+#ifdef GLOWLINE_IMPROV_BLE
+      if (identifyActive) return true;
+#endif
+      return false;
+    }
+
+    // WLED limits the current of every output (BusManager::initializeABL()).
+    static bool currentLimited() {
+      for (size_t b = 0; b < BusManager::getNumBusses(); b++) {
+        const Bus* bus = BusManager::getBus(b);
+        if (!bus || !bus->isDigital()) continue;
+        if (bus->getLEDCurrent() == 0) return false;
+        if (BusManager::ablMilliampsMax() == 0 && bus->getMaxCurrent() == 0) return false;
+      }
+      return true;
+    }
+
+    // From handleOverlayDraw(), which WS2812FX::show() calls before it paints the LEDs: the output
+    // brightness is applied there, after this (bus_manager.cpp BusDigital::setPixelColor()).
+    void drawCue() {
+      if (!apiCue.active()) return;
+      uint8_t viewBri = scaledBri(strip.getBrightness()); // what WS2812FX::setBrightness() gives the outputs
+      apiCueFrameAt = millis();
+      GlowlineApiCue::Frame f;
+      if (!apiCue.draw(apiCueFrameAt, cueBusy(), viewBri, currentLimited(), f)) {
+        BusManager::setBrightness(viewBri);
+        return;
+      }
+      BusManager::setBrightness(f.bri);
+      if (!f.cue) return;
+      uint16_t total = strip.getLengthTotal();
+      uint16_t n = total > GLOWLINE_CUE_MAX_LEDS ? GLOWLINE_CUE_MAX_LEDS : total;
+      for (uint16_t i = 0; i < total; i++) {
+        uint32_t c = i < n ? apiCue.colourAt(i, n) : 0;
+        strip.setPixelColor(i, RGBW32((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF, 0));
+      }
+    }
+
+    void stopCue() {
+      if (!apiCue.active()) return;
+      apiCue.stop();
+      BusManager::setBrightness(scaledBri(strip.getBrightness()));
+      strip.trigger(); // one frame without the cue, also on an off strip
+    }
+
+    void tickCue() {
+      if (apiCue.active()) {
+        if (cueBusy()) stopCue();
+        else if (millis() - apiCueFrameAt >= FRAMETIME_FIXED) strip.trigger(); // an off strip isn't rendered (wled.cpp loop())
+      }
+      sendCueAnswers();
+    }
+
+    void sendCueAnswers() {
+      char msg[112];
+      while (apiCue.takeAnswer(msg, sizeof(msg))) {
+        Serial.print(F("glowline cue: "));
+        Serial.println(msg);
+        if (wsState == WsState::CONNECTED) sendFrame(0x1, (const uint8_t*)msg, strlen(msg));
+      }
+    }
+
     // Keeps the NVS power flag in step with the strip once the boot cue is over. Brightness is not
     // power: only bri crossing zero counts, and it must hold for POWER_SETTLE_MS.
     void trackPower() {
       if (bootCuePhase != BootCuePhase::CUE_DONE) return;
+      if (apiCue.active()) return; // no flash write while a cue plays; a change made meanwhile is saved after it
 #ifdef GLOWLINE_SERIAL_PROVISION
       if (burnInRun || burnInShowFailed) return; // the burn-in's full brightness is not the owner's power
 #endif
@@ -1490,6 +1576,7 @@ class GlowlineUsermod : public Usermod {
     // config-save success signal's green/white) -- so it reads as "doing something on purpose,"
     // not as a crash or a frozen boot cue.
     void showOtaUpdatingCue() {
+      stopCue();
       bri = OTA_CUE_BRI;
       offMode = false;
       uint16_t total = strip.getLengthTotal();
@@ -1910,6 +1997,7 @@ class GlowlineUsermod : public Usermod {
 
     void checkStateReport() {
       if (successSignalPlaying) return; // report where the cue settles, not its green phase
+      if (apiCue.active()) return; // a change made during a cue is reported after it
       StateSnap now = readStateSnap();
       if (!stateBaselineSet) { stateBaseline = now; stateBaselineSet = true; return; }
       if (now == stateBaseline) { stateDirty = false; return; }
@@ -2496,7 +2584,10 @@ class GlowlineUsermod : public Usermod {
         return;
       }
 #endif
-      if (bootCuePhase == BootCuePhase::CUE_DONE) return;
+      if (bootCuePhase == BootCuePhase::CUE_DONE) {
+        drawCue();
+        return;
+      }
       uint16_t total = strip.getLengthTotal();
       if (total > GLOWLINE_CUE_MAX_LEDS) total = GLOWLINE_CUE_MAX_LEDS; // see GLOWLINE_CUE_MAX_LEDS's comment
       unsigned long now = millis();
@@ -2531,6 +2622,7 @@ class GlowlineUsermod : public Usermod {
       tickIdentify();
       bleTick();
 #endif
+      tickCue();
       trackPower();
 #ifdef GLOWLINE_SERIAL_PROVISION
       serialProvisionTick();
@@ -2600,7 +2692,8 @@ class GlowlineUsermod : public Usermod {
 #endif
 
       if (wsState == WsState::DISCONNECTED) {
-        if (reconnectDue && (long)(millis() - nextAttemptAt) >= 0) {
+        // Not while a cue plays (10.6 s at most): the TLS handshake blocks the loop and would freeze it mid-swell.
+        if (reconnectDue && !apiCue.active() && (long)(millis() - nextAttemptAt) >= 0) {
           reconnectDue = false;
           Serial.print(F("glowline ws: retry attempt firing (waited "));
           Serial.print(lastBackoffMs);
