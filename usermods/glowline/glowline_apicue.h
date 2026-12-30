@@ -23,12 +23,16 @@ namespace GlowlineApiCue {
 
 static const uint8_t CUE_BRI = 128;       // 50 %, as the boot cue; the current limiter works on top of it
 static const uint8_t NO_LIMITER_BRI = 13; // 5 % when the current limiter is off
+static constexpr float BREATHE_LEVEL = 0.7f; // softer than the others
 static const uint32_t MIN_MS = 1000;      // a shorter cue plays this long: less can't fade in and out gently
 static const uint32_t MAX_MS = 10000;
 static const uint32_t FADE_MS = 300;      // the strip's own picture out and in, and a replaced cue out
 // The most a cue moves on between two frames. The loop can hang for a second or more (TLS, a flash
 // write); the cue then goes on from where it was instead of jumping, which would be a hard step.
 static const uint32_t MAX_STEP_MS = 50;
+// A cue that is still going after this gets no frames, or very slow ones. It is ended, because the
+// board doesn't reconnect, report or save while one plays.
+static const uint32_t MAX_TOTAL_MS = 15000;
 static const size_t ID_MAX = 36;
 
 struct Frame {
@@ -47,6 +51,7 @@ class Player {
     const char* reason = parse(msg, id, c);
     if (!reason && busy) reason = "busy";
     if (reason) { answer(c.id, reason); return; }
+    timed = false;
     switch (phase) {
       case Phase::IDLE:     cur = c; fade = FADE_MS; fresh = true; phase = Phase::VIEW_OUT; return;
       case Phase::VIEW_IN:  cur = c; phase = Phase::VIEW_OUT; return; // dims out again from where it is
@@ -63,6 +68,13 @@ class Player {
     if (phase == Phase::VIEW_OUT) answer(cur.id, "busy");
     if (phase == Phase::CUT) answer(next.id, "busy");
     phase = Phase::IDLE;
+  }
+
+  // Every turn of the main loop: true once the newest cue has had the strip for longer than any cue can last.
+  bool overdue(uint32_t now) {
+    if (phase == Phase::IDLE) return false;
+    if (!timed) { since = now; timed = true; }
+    return now - since > MAX_TOTAL_MS;
   }
 
   // Once per frame. viewBri: WLED's own output brightness now, 0 = off. False: no cue, WLED's picture
@@ -99,6 +111,25 @@ class Player {
     f.cue = true;
     f.bri = limited ? CUE_BRI : NO_LIMITER_BRI;
     return true;
+  }
+
+  // The brightness to send draw()'s frame out at: f.bri, scaled so that a ramp ends where the current
+  // limiter would clip it. WLED clips after brightness (bus_manager.cpp applyABL()): full white on 480
+  // LEDs meets 2500 mA at brightness 18 of 255, so a ramp to 255 would be a 1.9 A step in one frame.
+  // viewSum: r + g + b of WLED's picture, all LEDs, after gamma. budget: mA for the n LEDs.
+  template <class Gamma>
+  uint8_t underLimit(const Frame& f, uint8_t viewBri, uint64_t viewSum, uint16_t n, uint32_t mAPerLed,
+                     uint32_t budget, Gamma gamma) const {
+    if (!f.cue) {
+      uint8_t top = ceiling(viewSum, n, mAPerLed, budget);
+      return top < viewBri ? f.bri * top / viewBri : f.bri;
+    }
+    // The cue at its fullest, so one figure holds for all of it. Chase lights an eighth of the strip.
+    float level = cur.pattern == Pattern::BREATHE ? BREATHE_LEVEL : 1;
+    uint64_t sum = gamma((uint8_t)(cur.r * level)) + gamma((uint8_t)(cur.g * level)) + gamma((uint8_t)(cur.b * level));
+    sum *= cur.pattern == Pattern::CHASE ? n / 8 + 1 : n;
+    uint8_t top = ceiling(sum, n, mAPerLed, budget);
+    return top < f.bri ? top : f.bri;
   }
 
   // Colour (0xRRGGBB) of LED i of n in the frame draw() just described.
@@ -140,6 +171,8 @@ class Player {
   uint32_t fade = 0;   // the strip's picture: 0 = dark, FADE_MS = full
   uint32_t cut = 0;    // the replaced cue: FADE_MS = full, 0 = gone
   uint32_t lastAt = 0;
+  uint32_t since = 0;  // overdue(): when it first saw the newest cue
+  bool timed = false;
   bool fresh = true;   // no frame yet, so no time has passed
   float gain = 0, run = 0; // this frame: the level, and how far along the strip (0-1)
   Answer answers[4] = {};
@@ -156,6 +189,15 @@ class Player {
     f.cue = false;
     f.bri = (uint8_t)(viewBri * fade / FADE_MS);
     return true;
+  }
+
+  // The brightness at which LEDs adding up to `sum` meet the limit, by WLED's own estimate: each LED
+  // takes 1 mA, plus its share of mAPerLed (r + g + b = 765 is all of it).
+  static uint8_t ceiling(uint64_t sum, uint16_t n, uint32_t mAPerLed, uint32_t budget) {
+    if (!sum || !mAPerLed) return 255;
+    if (budget <= n) return 1;
+    uint64_t top = (uint64_t)(budget - n) * 765 * 255 / (sum * mAPerLed);
+    return top > 255 ? 255 : top < 1 ? 1 : (uint8_t)top;
   }
 
   static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
@@ -175,7 +217,7 @@ class Player {
     if (t >= cur.ms) return; // the last frame is dark
     switch (cur.pattern) {
       case Pattern::PULSE:   gain = swell(t, period(1500)); break;
-      case Pattern::BREATHE: gain = 0.7f * swell(t, period(3000)); break;
+      case Pattern::BREATHE: gain = BREATHE_LEVEL * swell(t, period(3000)); break;
       case Pattern::CHASE: { // fades in, runs, fades out
         uint32_t p = period(1500), x = t % p;
         gain = clamp01((x < p - x ? x : p - x) / 350.0f);

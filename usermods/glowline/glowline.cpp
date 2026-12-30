@@ -1260,20 +1260,56 @@ class GlowlineUsermod : public Usermod {
       return true;
     }
 
+    // The cue's frame at a brightness the limiter won't clip, with WLED's own figures (BusManager::applyABL()).
+    // With a limit per output instead of one for all, their sum: exact for one output, as on every Lumen board.
+    uint8_t cueBriUnderLimit(const GlowlineApiCue::Frame& f, uint8_t viewBri, uint16_t total) {
+      uint32_t budget = BusManager::ablMilliampsMax(), perLed = 0;
+      bool perBus = budget == 0;
+      for (size_t b = 0; b < BusManager::getNumBusses(); b++) {
+        const Bus* bus = BusManager::getBus(b);
+        if (!bus || !bus->isDigital()) continue;
+        if (bus->getLEDCurrent() > perLed) perLed = bus->getLEDCurrent();
+        if (perBus) budget += bus->getMaxCurrent();
+      }
+      if (perLed == 255) perLed = 12; // WLED's mark for WS2815 (BusDigital::estimateCurrent())
+      budget = budget > MA_FOR_ESP ? budget - MA_FOR_ESP : 0;
+      uint64_t sum = 0;
+      if (!f.cue) {
+        for (uint16_t i = 0; i < total; i++) {
+          uint32_t c = strip.getPixelColor(i);
+          if (gammaCorrectCol) c = gamma32(c);
+          sum += R(c) + G(c) + B(c);
+        }
+      }
+      return apiCue.underLimit(f, viewBri, sum, total, perLed, budget,
+                               [](uint8_t v) -> uint8_t { return gammaCorrectCol ? gamma8(v) : v; });
+    }
+
+    // Hands the outputs' brightness back to WLED. The web server's task can change it in the same instant
+    // (POST /json/state with no fade) and WS2812FX::setBrightness() wouldn't set it twice, so look again.
+    static void restoreOutputBri() {
+      uint8_t b;
+      do {
+        b = scaledBri(strip.getBrightness()); // what WS2812FX::setBrightness() gives the outputs
+        BusManager::setBrightness(b);
+      } while (b != scaledBri(strip.getBrightness()));
+    }
+
     // From handleOverlayDraw(), which WS2812FX::show() calls before it paints the LEDs: the output
     // brightness is applied there, after this (bus_manager.cpp BusDigital::setPixelColor()).
     void drawCue() {
       if (!apiCue.active()) return;
-      uint8_t viewBri = scaledBri(strip.getBrightness()); // what WS2812FX::setBrightness() gives the outputs
+      uint8_t viewBri = scaledBri(strip.getBrightness());
+      bool limited = currentLimited();
       apiCueFrameAt = millis();
       GlowlineApiCue::Frame f;
-      if (!apiCue.draw(apiCueFrameAt, cueBusy(), viewBri, currentLimited(), f)) {
-        BusManager::setBrightness(viewBri);
+      if (!apiCue.draw(apiCueFrameAt, cueBusy(), viewBri, limited, f)) {
+        restoreOutputBri();
         return;
       }
-      BusManager::setBrightness(f.bri);
-      if (!f.cue) return;
       uint16_t total = strip.getLengthTotal();
+      BusManager::setBrightness(limited ? cueBriUnderLimit(f, viewBri, total) : f.bri);
+      if (!f.cue) return;
       uint16_t n = total > GLOWLINE_CUE_MAX_LEDS ? GLOWLINE_CUE_MAX_LEDS : total;
       for (uint16_t i = 0; i < total; i++) {
         uint32_t c = i < n ? apiCue.colourAt(i, n) : 0;
@@ -1284,13 +1320,13 @@ class GlowlineUsermod : public Usermod {
     void stopCue() {
       if (!apiCue.active()) return;
       apiCue.stop();
-      BusManager::setBrightness(scaledBri(strip.getBrightness()));
+      restoreOutputBri();
       strip.trigger(); // one frame without the cue, also on an off strip
     }
 
     void tickCue() {
       if (apiCue.active()) {
-        if (cueBusy()) stopCue();
+        if (cueBusy() || apiCue.overdue(millis())) stopCue();
         else if (millis() - apiCueFrameAt >= FRAMETIME_FIXED) strip.trigger(); // an off strip isn't rendered (wled.cpp loop())
       }
       sendCueAnswers();
@@ -1309,7 +1345,7 @@ class GlowlineUsermod : public Usermod {
     // power: only bri crossing zero counts, and it must hold for POWER_SETTLE_MS.
     void trackPower() {
       if (bootCuePhase != BootCuePhase::CUE_DONE) return;
-      if (apiCue.active()) return; // no flash write while a cue plays; a change made meanwhile is saved after it
+      if (apiCue.active()) return; // a change made while a cue plays is saved after it
 #ifdef GLOWLINE_SERIAL_PROVISION
       if (burnInRun || burnInShowFailed) return; // the burn-in's full brightness is not the owner's power
 #endif
@@ -2692,7 +2728,7 @@ class GlowlineUsermod : public Usermod {
 #endif
 
       if (wsState == WsState::DISCONNECTED) {
-        // Not while a cue plays (10.6 s at most): the TLS handshake blocks the loop and would freeze it mid-swell.
+        // Not while a cue plays (about 11 s, 15 at most: overdue()): the TLS handshake blocks the loop and would freeze it mid-swell.
         if (reconnectDue && !apiCue.active() && (long)(millis() - nextAttemptAt) >= 0) {
           reconnectDue = false;
           Serial.print(F("glowline ws: retry attempt firing (waited "));
