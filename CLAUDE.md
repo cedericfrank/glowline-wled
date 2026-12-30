@@ -5,14 +5,16 @@ committed here is published. See `AGENTS.md` for WLED coding conventions.
 
 ## Session start
 
-Follow the lumen-shared session protocol (end of this file). `docs/PLAN.md` (local-only, in
-`.git/info/exclude`, never committed) holds this repo's technical design; priorities live in
-`lumen-shared/ROADMAP.md`. Current state lives in `lumen-shared/status/glowline-wled.md`, never in
-this public repo. Plan first.
+Follow the lumen-shared session protocol (end of this file); it outranks anything else here about session start, reporting
+and lumen-shared edits. If `~/dev/lumen-shared` is not in your working directories, stop and ask the maintainer to restart
+with it attached. State and priorities live there, never in this public repo. `docs/PLAN.md` (local-only, never committed)
+holds the technical design. This repo owns `lumen-shared/contracts/firmware.md`.
 
 ## Rules
 
-1. **Plan first**; stop at every GATE.
+1. **"Continue" means start:** the next request in `lumen-shared/requests/`, then the ROADMAP's current milestone. Stop for
+   the maintainer's go at Rule 5, where a request or the ROADMAP says so, or when asked for a plan. Nothing under the
+   ROADMAP's "Later" starts without one: bench stability beats features.
 2. Stay in this repository. Exception: the attached lumen-shared directory, edited per the session
    protocol.
 3. **Keys:** never open, print, copy or `cat` anything in `~/.lumen-keys/`. The signing script
@@ -20,10 +22,10 @@ this public repo. Plan first.
    key material. Never commit keys or signed binaries.
 4. **Never flash, erase, or push OTA to any device.** Build only; the maintainer does every device
    operation.
-5. **Frozen** unless a change is justified first and approved (approved exception, 2026-10-12: the
-   stock `markOTAvalid()` rollback fix in REQ-060; see DECISIONS.md): the embedded OTA public keys, the
-   OTA rollback logic (including the `extern "C" verifyRollbackLater()` override), the partition
-   table, the usermod's WLED usermod ID, and EUPL/WLED copyright notices.
+5. **Frozen** unless a change is justified first and approved: the embedded OTA public keys, the OTA rollback logic
+   (including the `extern "C" verifyRollbackLater()` override), the partition table, the usermod's WLED usermod ID, and
+   EUPL/WLED copyright notices. One approved exception (2026-10-12, REQ-060): the stock `markOTAvalid()` rollback fix; see
+   `lumen-shared/decisions/glowline-wled.md` "Firmware".
 6. One variable per release: no upstream WLED merges, platform upgrades, or refactors.
 7. Verify WLED, ESP-IDF and Arduino-ESP32 specifics against source or official docs; cite file and
    line when reporting.
@@ -48,18 +50,10 @@ Signing: `usermods/glowline/readme.md` ("Signing a release (macOS)").
 Envs containing `BENCH` / `DO_NOT_SHIP`, and the `GLOWLINE_OTA_TEST_FORCE_BAD_HOST` flag, are for
 bench rollback tests only; never ship their output.
 
-## Role: on-demand
-Requests in `lumen-shared/requests/` and ROADMAP.md items for the current milestone come first; `docs/PLAN.md` items stay in scope after them. "On-demand" means
-no new phase starts without the maintainer's go (Rule 1). Bench stability beats features.
-You own `lumen-shared/contracts/firmware.md`.
+## Tests
 
-## Shared context
-
-`~/dev/lumen-shared` must be attached to this session. If it is not (no `lumen-shared` in your
-working directories), stop and ask Ceddy to restart the session with it attached.
+`npm test` needs no board. Never run it beside a build: `tools/cdata-test.js` rewrites the `wled00/html_*.h` headers the
+build reads. A request's acceptance tests go in `usermods/glowline/test/acceptance/REQ-nnn/`; what only a strip can show
+is a bench check, named in the request before the build.
 
 @../lumen-shared/SESSION-PROTOCOL.md
-
-The protocol above replaces the old "Shared context" rules (RUNBOOK.md reading, PROGRESS.md and
-"For the runbook" blocks). It outranks anything else in this file about session start, reporting
-and lumen-shared edits.
